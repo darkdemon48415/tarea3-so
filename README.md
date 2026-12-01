@@ -30,7 +30,7 @@ Para detener la simulación en cualquier momento y mostrar el reporte final con 
 
 ```ArchivoSimulado```: conserva el identificador, nombre, tamaño, ```bloquesDatos``` (exclusivamente bloques de datos en orden lógico, sin bloques de índice) y ```bloquesAsignados``` (todos los bloques reservados, incluyendo índice cuando aplica), además de ```bloqueInicial``` o ```bloqueIndice```.
 
-```MetricasSimulacion``` y vectores de estado (```bloquesLibres```, ```duenoBloque```): rastrean disponibilidad por bloque, archivos creados/eliminados, accesos lógicos, bloques recorridos y fragmentación externa.
+```Metricas``` y vectores de estado (```bloquesLibres```, ```duenoBloque```): rastrean disponibilidad por bloque, archivos creados/eliminados, accesos lógicos, bloques recorridos y fragmentación externa.
 
 # Funciones principales:
 
@@ -44,6 +44,6 @@ Para detener la simulación en cualquier momento y mostrar el reporte final con 
 
 ```calcularFragmentacionExterna``` y ```mostrarEstadisticasFinales```: cuantifican huecos inutilizables en asignación contigua y emiten el reporte final.
 
-**Punteros de 4 bytes** (```kTamPunteroBytes = 4```): se asumen punteros de 4 bytes tanto en la asignación Indexada (para calcular cuántos punteros caben por bloque índice) como en la asignación Enlazada, donde cada bloque útil de datos dispone de ```tamBloqueBytes - 4``` bytes para carga útil al calcular los bloques necesarios del archivo.
+**Punteros de 4 bytes** (```tamPunteroBytes = 4```): se asumen punteros de 4 bytes tanto en la asignación Indexada (para calcular cuántos punteros caben por bloque índice) como en la asignación Enlazada, donde cada bloque útil de datos dispone de ```tamBloqueBytes - 4``` bytes para carga útil al calcular los bloques necesarios del archivo.
 
 **Manejo de señales SIGINT**: se registra ```manejarSigint``` mediante ```std::signal(SIGINT, manejarSigint```) sobre una bandera ```volatile std::sig_atomic_t detenerPorSenal```, permitiendo interrumpir el bucle temporal con ```Ctrl + C``` y ejecutar ```mostrarEstadisticasFinales``` antes de salir.
