@@ -134,7 +134,27 @@ std::vector<size_t> tomarBloquesLibres(const std::vector<bool>& bloquesLibres, s
     return elegidos;
 }
 
-// Calcula bloques de datos necesarios (en KB)
+// Calcula bloques de datos necesarios (en KB) y descuenta 4 bytes por puntero en asignacion Enlazada ('E')
+size_t calcularBloquesDatos(char mecanismo, size_t tamArchivoKB, double tamBloqueKB) {
+    constexpr size_t tamPunteroBytes = 4;
+    double tamBloqueBytesExacto = tamBloqueKB * 1024.0;
+    double tamArchivoBytes = static_cast<double>(tamArchivoKB) * 1024.0;
+
+    if (mecanismo == 'E') {
+        double espacioUtilBytes = tamBloqueBytesExacto - static_cast<double>(tamPunteroBytes);
+        if (espacioUtilBytes <= 0.0) {
+            double exacto = tamArchivoBytes / std::max(1.0, tamBloqueBytesExacto);
+            return static_cast<size_t>(std::ceil(exacto));
+        }
+        double exacto = tamArchivoBytes / espacioUtilBytes;
+        return static_cast<size_t>(std::ceil(exacto));
+    }
+
+    double exacto = tamArchivoBytes / std::max(1.0, tamBloqueBytesExacto);
+    return static_cast<size_t>(std::ceil(exacto));
+}
+
+// Sobrecarga auxiliar para calcular bloques de datos sin mecanismo explicito
 size_t calcularBloquesDatos(size_t tamArchivoKB, double tamBloqueKB) {
     double exacto = static_cast<double>(tamArchivoKB) / tamBloqueKB;
     return static_cast<size_t>(std::ceil(exacto));
@@ -149,6 +169,15 @@ size_t calcularBloquesIndice(size_t bloquesDatos, double tamBloqueKB) {
     return static_cast<size_t>(
         std::ceil(static_cast<double>(bloquesDatos) / static_cast<double>(punterosPorBloqueIndice))
     );
+}
+
+// Calcula el total de bloques requeridos para un archivo segun el mecanismo (incluye bloques indice en 'I')
+size_t calcularBloquesRequeridos(char mecanismo, size_t tamArchivoKB, double tamBloqueKB) {
+    size_t bloquesDatos = calcularBloquesDatos(mecanismo, tamArchivoKB, tamBloqueKB);
+    if (mecanismo == 'I') {
+        return bloquesDatos + calcularBloquesIndice(bloquesDatos, tamBloqueKB);
+    }
+    return bloquesDatos;
 }
 
 
@@ -197,7 +226,12 @@ bool asignarArchivo(
     std::vector<int>& duenoBloque, // -1 = libre, >= 0 = id de archivo
     ArchivoSimulado& archivo
 ) {
-    size_t bloquesDatos = calcularBloquesDatos(archivo.tamanoKB, cfg.tamBloqueKB);
+    archivo.bloquesDatos.clear();
+    archivo.bloquesAsignados.clear();
+    archivo.bloqueIndice.reset();
+    archivo.bloqueInicial.reset();
+
+    size_t bloquesDatos = calcularBloquesDatos(cfg.mecanismo, archivo.tamanoKB, cfg.tamBloqueKB);
     archivo.bloquesDatosNecesarios = bloquesDatos;
 
     if (cfg.mecanismo == 'C') {
@@ -206,10 +240,13 @@ bool asignarArchivo(
             return false;
         }
         archivo.bloqueInicial = *inicio;
+        archivo.bloquesDatos.reserve(bloquesDatos);
+        archivo.bloquesAsignados.reserve(bloquesDatos);
         for (size_t i = 0; i < bloquesDatos; ++i) {
             size_t idx = *inicio + i;
             bloquesLibres[idx] = false;
             duenoBloque[idx] = static_cast<int>(archivo.id);
+            archivo.bloquesDatos.push_back(idx);
             archivo.bloquesAsignados.push_back(idx);
         }
         return true;
@@ -224,6 +261,7 @@ bool asignarArchivo(
             bloquesLibres[idx] = false;
             duenoBloque[idx] = static_cast<int>(archivo.id);
         }
+        archivo.bloquesDatos = elegidos;
         archivo.bloquesAsignados = std::move(elegidos);
         return true;
     }
@@ -247,6 +285,10 @@ bool asignarArchivo(
         for (size_t idx : elegidos) {
             bloquesLibres[idx] = false;
             duenoBloque[idx] = static_cast<int>(archivo.id);
+        }
+        archivo.bloquesDatos.reserve(bloquesDatos);
+        for (size_t i = bloquesIndiceNecesarios; i < elegidos.size(); ++i) {
+            archivo.bloquesDatos.push_back(elegidos[i]);
         }
         archivo.bloquesAsignados = std::move(elegidos);
         return true;
@@ -415,12 +457,10 @@ int main() {
                 tiempoSeg
             };
 
+            size_t bloquesReq = calcularBloquesRequeridos(cfg.mecanismo, tamAleatorioKB, cfg.tamBloqueKB);
+
             if (asignarArchivo(cfg, bloquesLibres, duenoBloque, nuevo)) {
                 ++metricas.archivosCreados;
-                size_t bloquesReq = calcularBloquesDatos(tamAleatorioKB, cfg.tamBloqueKB);
-                if (cfg.mecanismo == 'I') {
-                    bloquesReq += calcularBloquesIndice(bloquesReq, cfg.tamBloqueKB);
-                }
                 metricas.fragmentacionExternaBloques =
                     calcularFragmentacionExterna(cfg, bloquesLibres, bloquesReq);
 
@@ -432,10 +472,6 @@ int main() {
                 archivosActivos.push_back(std::move(nuevo));
                 ++siguienteId;
             } else {
-                size_t bloquesReq = calcularBloquesDatos(tamAleatorioKB, cfg.tamBloqueKB);
-                if (cfg.mecanismo == 'I') {
-                    bloquesReq += calcularBloquesIndice(bloquesReq, cfg.tamBloqueKB);
-                }
                 size_t libresActuales = contarBloquesLibres(bloquesLibres);
                 metricas.fragmentacionExternaBloques =
                     calcularFragmentacionExterna(cfg, bloquesLibres, bloquesReq);
@@ -458,10 +494,7 @@ int main() {
             eliminarArchivoAleatorio(archivosActivos, bloquesLibres, duenoBloque, gen, metricas, tiempoSeg);
             simularAccesoLogico(cfg, archivosActivos, gen, metricas, tiempoSeg);
 
-            size_t muestraReq = calcularBloquesDatos(cfg.minArchivoKB, cfg.tamBloqueKB);
-            if (cfg.mecanismo == 'I') {
-                muestraReq += calcularBloquesIndice(muestraReq, cfg.tamBloqueKB);
-            }
+            size_t muestraReq = calcularBloquesRequeridos(cfg.mecanismo, cfg.minArchivoKB, cfg.tamBloqueKB);
             metricas.fragmentacionExternaBloques =
                 calcularFragmentacionExterna(cfg, bloquesLibres, muestraReq);
         }
