@@ -2,11 +2,23 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
+#include <csignal>
+
+// Maneja la interrupción por teclado (Ctrl + C) para detener la simulación
+namespace {
+    volatile std::sig_atomic_t detenerPorSenal = 0;
+
+    void manejarSigint(int) {
+        detenerPorSenal = 1;
+    }
+}
 
 // Configuracion Simulacion: Crea los parametros requeridos
 struct ConfigSimulacion {
@@ -23,6 +35,7 @@ struct ArchivoSimulado {
     std::string nombre;
     size_t tamanoKB;
     size_t bloquesDatosNecesarios;
+    std::vector<size_t> bloquesDatos;       // Solo bloques de datos en orden logico
     std::vector<size_t> bloquesAsignados;   // Incluye bloque(s) indice si aplica
     std::optional<size_t> bloqueIndice;     // Principal bloque indice en asignacion Indexada
     std::optional<size_t> bloqueInicial;    // Primer bloque en asignacion Contigua
@@ -30,9 +43,11 @@ struct ArchivoSimulado {
 };
 
 struct Metricas {
+    size_t archivosCreados = 0;
     size_t archivosEliminados = 0;
     size_t accesosLogicosRealizados = 0;
     size_t totalBloquesRecorridos = 0;
+    size_t fragmentacionExternaBloques = 0;
 };
 
 // Leer el Mecanismo: El usuario elige 1 de los 3 mencanismos de la asignación
@@ -79,6 +94,7 @@ bool leerConfiguracion(ConfigSimulacion& cfg) {
     return cfg.totalBloques > 0;
 }
 
+// Cuenta la cantidad total de bloques libres disponibles en el disco
 size_t contarBloquesLibres(const std::vector<bool>& bloquesLibres) {
     return static_cast<size_t>(std::count(bloquesLibres.begin(), bloquesLibres.end(), true));
 }
@@ -124,6 +140,57 @@ size_t calcularBloquesDatos(size_t tamArchivoKB, double tamBloqueKB) {
     return static_cast<size_t>(std::ceil(exacto));
 }
 
+
+// Calcula bloques de índice necesarios según los bloques de datos y punteros de 4 bytes
+size_t calcularBloquesIndice(size_t bloquesDatos, double tamBloqueKB) {
+    constexpr size_t tamPunteroBytes = 4;
+    size_t tamBloqueBytes = static_cast<size_t>(std::max(1.0, tamBloqueKB * 1024.0));
+    size_t punterosPorBloqueIndice = std::max<size_t>(1, tamBloqueBytes / tamPunteroBytes);
+    return static_cast<size_t>(
+        std::ceil(static_cast<double>(bloquesDatos) / static_cast<double>(punterosPorBloqueIndice))
+    );
+}
+
+
+
+// Calcula bloques libres que quedan en fragmentos (huecos contiguos menores al requerimiento
+// en asignacion contigua, o bloques dispersos no utilizables como bloque contiguo).
+size_t calcularFragmentacionExterna(
+    const ConfigSimulacion& cfg,
+    const std::vector<bool>& bloquesLibres,
+    size_t bloquesRequeridosParaArchivo
+) {
+    if (cfg.mecanismo != 'C') {
+        // En asignacion enlazada e indexada no ocurre fragmentacion externa por huecos contiguos.
+        return 0;
+    }
+
+    size_t totalLibres = contarBloquesLibres(bloquesLibres);
+    if (totalLibres < bloquesRequeridosParaArchivo) {
+        return 0;
+    }
+
+    size_t huecosNoUtilizables = 0;
+    size_t rachaActual = 0;
+
+    for (size_t i = 0; i < bloquesLibres.size(); ++i) {
+        if (bloquesLibres[i]) {
+            ++rachaActual;
+        } else {
+            if (rachaActual > 0 && rachaActual < bloquesRequeridosParaArchivo) {
+                huecosNoUtilizables += rachaActual;
+            }
+            rachaActual = 0;
+        }
+    }
+    if (rachaActual > 0 && rachaActual < bloquesRequeridosParaArchivo) {
+        huecosNoUtilizables += rachaActual;
+    }
+
+    return huecosNoUtilizables;
+}
+
+// Asigna bloques de disco a un archivo según el mecanismo elegido (C, E o I)
 bool asignarArchivo(
     const ConfigSimulacion& cfg,
     std::vector<bool>& bloquesLibres,
@@ -188,7 +255,7 @@ bool asignarArchivo(
     return false;
 }
 
-
+// Elimina un archivo activo al azar y libera sus bloques en el disco
 void eliminarArchivoAleatorio(
     std::vector<ArchivoSimulado>& archivosActivos,
     std::vector<bool>& bloquesLibres,
@@ -217,8 +284,7 @@ void eliminarArchivoAleatorio(
               << " (" << objetivo.bloquesAsignados.size() << " bloques liberados)\n";
 }
 
-
-
+// Simula la lectura de un bloque lógico al azar y suma los accesos físicos necesarios
 void simularAccesoLogico(
     const ConfigSimulacion& cfg,
     const std::vector<ArchivoSimulado>& archivosActivos,
@@ -231,56 +297,77 @@ void simularAccesoLogico(
     std::uniform_int_distribution<size_t> distArchivo(0, archivosActivos.size() - 1);
     const ArchivoSimulado& archivo = archivosActivos[distArchivo(gen)];
 
-    size_t totalBloquesDatos = std::max<size_t>(1, archivo.bloquesDatosNecesarios);
-    std::uniform_int_distribution<size_t> distBloqueLogico(0, totalBloquesDatos - 1);
+    if (archivo.bloquesDatos.empty()) return;
+
+    std::uniform_int_distribution<size_t> distBloqueLogico(0, archivo.bloquesDatos.size() - 1);
     size_t bloqueLogico = distBloqueLogico(gen);
 
-    size_t bloquesRecorridos = 1;
+    size_t ubicacionFisica = archivo.bloquesDatos[bloqueLogico];
+    size_t accesosNecesarios = 1;
+
     if (cfg.mecanismo == 'C') {
-        // Acceso directo al bloque calculado
-        bloquesRecorridos = 1;
+        ubicacionFisica = archivo.bloqueInicial.value_or(0) + bloqueLogico;
+        accesosNecesarios = 1;
     } else if (cfg.mecanismo == 'E') {
-        // Recorre secuencialmente desde el inicio hasta el bloque logico solicitado
-        bloquesRecorridos = bloqueLogico + 1;
+        ubicacionFisica = archivo.bloquesDatos[bloqueLogico];
+        accesosNecesarios = bloqueLogico + 1;
     } else if (cfg.mecanismo == 'I') {
-        // Lee bloque(s) de indice + bloque de datos
-        size_t bloquesIndice = (archivo.bloquesAsignados.size() > archivo.bloquesDatosNecesarios)
-                                   ? (archivo.bloquesAsignados.size() - archivo.bloquesDatosNecesarios)
+        ubicacionFisica = archivo.bloquesDatos[bloqueLogico];
+        size_t bloquesIndice = (archivo.bloquesAsignados.size() > archivo.bloquesDatos.size())
+                                   ? (archivo.bloquesAsignados.size() - archivo.bloquesDatos.size())
                                    : 1;
-        bloquesRecorridos = bloquesIndice + 1;
+        accesosNecesarios = bloquesIndice + 1;
     }
 
     ++metricas.accesosLogicosRealizados;
-    metricas.totalBloquesRecorridos += bloquesRecorridos;
+    metricas.totalBloquesRecorridos += accesosNecesarios;
 
     std::cout << "[t=" << tiempoSeg << "s] [ACCESO LOGICO] Archivo " << archivo.nombre
               << " | bloque logico #" << bloqueLogico
-              << " | bloques inspeccionados: " << bloquesRecorridos << "\n";
+              << " -> bloque fisico #" << ubicacionFisica
+              << " | accesos necesarios: " << accesosNecesarios << "\n";
 }
 
+// Imprime en consola el resumen de métricas y utilización al terminar la simulación
+void mostrarEstadisticasFinales(
+    const ConfigSimulacion& cfg,
+    const std::vector<bool>& bloquesLibres,
+    const std::vector<ArchivoSimulado>& archivosActivos,
+    const Metricas& metricas,
+    const std::string& motivoFin
+) {
+    size_t libres = contarBloquesLibres(bloquesLibres);
+    size_t ocupados = cfg.totalBloques - libres;
+    double utilizacionPct = (cfg.totalBloques > 0)
+                                ? (static_cast<double>(ocupados) / static_cast<double>(cfg.totalBloques)) * 100.0
+                                : 0.0;
+    double promedioAccesos = (metricas.accesosLogicosRealizados > 0)
+                                 ? (static_cast<double>(metricas.totalBloquesRecorridos) /
+                                    static_cast<double>(metricas.accesosLogicosRealizados))
+                                 : 0.0;
+    double fragExternaKB = static_cast<double>(metricas.fragmentacionExternaBloques) * cfg.tamBloqueKB;
 
-void imprimirResumenArchivo(const ArchivoSimulado& a, char mecanismo) {
-    std::cout << "[t=" << a.tiempoCreacionSeg << "s] Creado " << a.nombre
-              << " (" << a.tamanoKB << " KB) -> bloques asignados: "
-              << a.bloquesAsignados.size();
-
-    if (mecanismo == 'C' && a.bloqueInicial.has_value()) {
-        std::cout << " [contiguo desde #" << *a.bloqueInicial << "]";
-    } else if (mecanismo == 'E' && !a.bloquesAsignados.empty()) {
-        std::cout << " [enlazada: #" << a.bloquesAsignados.front();
-        for (size_t i = 1; i < a.bloquesAsignados.size(); ++i) {
-            std::cout << " -> #" << a.bloquesAsignados[i];
-        }
-        std::cout << "]";
-    } else if (mecanismo == 'I' && a.bloqueIndice.has_value()) {
-        std::cout << " [indice en #" << *a.bloqueIndice << "]";
-    }
-    std::cout << "\n";
+    std::cout << "\n======================================================\n";
+    std::cout << "                     REPORTE FINAL\n";
+    std::cout << "========================================================\n";
+    std::cout << "Motivo de termino: " << motivoFin << "\n";
+    std::cout << "Mecanismo utilizado: " << cfg.mecanismo << "\n";
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "Utilizacion del disco: " << ocupados << " / " << cfg.totalBloques
+              << " bloques (" << utilizacionPct << "%)\n";
+    std::cout << "Archivos creados: " << metricas.archivosCreados << "\n";
+    std::cout << "Archivos eliminados: " << metricas.archivosEliminados << "\n";
+    std::cout << "Archivos activos al finalizar: " << archivosActivos.size() << "\n";
+    std::cout << "Fragmentacion externa registrada: " << metricas.fragmentacionExternaBloques
+              << " bloques (" << fragExternaKB << " KB)\n";
+    std::cout << "Promedio de accesos por consulta logica: " << promedioAccesos << "\n";
+    std::cout << "======================================================\n";
 }
 
-
-
+// Ejecuta el ciclo principal de simulación paso a paso hasta llenar el disco o recibir Ctrl + C
 int main() {
+    std::signal(SIGINT, manejarSigint);
+
     ConfigSimulacion cfg{};
     if (!leerConfiguracion(cfg)) {
         std::cerr << "Error en los parametros ingresados.\n";
@@ -296,22 +383,25 @@ int main() {
     std::mt19937 gen(rd());
     std::uniform_int_distribution<size_t> distTam(cfg.minArchivoKB, cfg.maxArchivoKB);
 
-    // 1000 ms = 1 segundo real por cada segundo simulado.
-    // Puedes bajarlo a 150-200 ms durante tus pruebas para llegar rapido a t = 30s+.
-    constexpr int msPorSegundoSimulado = 200;
-    constexpr int duracionTotalSeg = 45; // Demo hasta 45s para ver creacion + eventos desde t=30s
+    constexpr int msPorSegundoSimulado = 1000;
 
     std::cout << "\n--- Simulacion iniciada (mecanismo " << cfg.mecanismo << ") ---\n";
-    std::cout << "Total bloques: " << cfg.totalBloques << "\n\n";
+    std::cout << "Total bloques: " << cfg.totalBloques
+              << " | Presiona Ctrl + C para detener y ver el reporte final.\n\n";
 
     size_t siguienteId = 1;
-    bool falloAsignacion = false;
+    int tiempoSeg = 0;
+    std::string motivoFin = "Simulacion detenida";
 
-    for (int t = 1; t <= duracionTotalSeg; ++t) {
+    while (!detenerPorSenal) {
         std::this_thread::sleep_for(std::chrono::milliseconds(msPorSegundoSimulado));
+        if (detenerPorSenal) {
+            break;
+        }
 
-        // Cada 2 segundos: crear un archivo con tamano aleatorio en el rango
-        if (t % 2 == 0) {
+        ++tiempoSeg;
+
+        if (tiempoSeg % 2 == 0) {
             size_t tamAleatorioKB = distTam(gen);
             ArchivoSimulado nuevo{
                 siguienteId,
@@ -319,42 +409,68 @@ int main() {
                 tamAleatorioKB,
                 0,
                 {},
+                {},
                 std::nullopt,
                 std::nullopt,
-                t
+                tiempoSeg
             };
 
             if (asignarArchivo(cfg, bloquesLibres, duenoBloque, nuevo)) {
-                std::cout << "[t=" << t << "s] [CREACION] " << nuevo.nombre
+                ++metricas.archivosCreados;
+                size_t bloquesReq = calcularBloquesDatos(tamAleatorioKB, cfg.tamBloqueKB);
+                if (cfg.mecanismo == 'I') {
+                    bloquesReq += calcularBloquesIndice(bloquesReq, cfg.tamBloqueKB);
+                }
+                metricas.fragmentacionExternaBloques =
+                    calcularFragmentacionExterna(cfg, bloquesLibres, bloquesReq);
+
+                std::cout << "[t=" << tiempoSeg << "s] [CREACION] " << nuevo.nombre
                           << " (" << nuevo.tamanoKB << " KB, "
-                          << nuevo.bloquesAsignados.size() << " bloques)\n";
+                          << nuevo.bloquesAsignados.size() << " bloques)"
+                          << " | Frag. ext.: " << metricas.fragmentacionExternaBloques << " bloques\n";
+
                 archivosActivos.push_back(std::move(nuevo));
                 ++siguienteId;
             } else {
-                std::cout << "[t=" << t << "s] [SIN ESPACIO] No se pudo asignar "
-                          << nuevo.nombre << " (" << nuevo.tamanoKB << " KB).\n";
-                falloAsignacion = true;
+                size_t bloquesReq = calcularBloquesDatos(tamAleatorioKB, cfg.tamBloqueKB);
+                if (cfg.mecanismo == 'I') {
+                    bloquesReq += calcularBloquesIndice(bloquesReq, cfg.tamBloqueKB);
+                }
+                size_t libresActuales = contarBloquesLibres(bloquesLibres);
+                metricas.fragmentacionExternaBloques =
+                    calcularFragmentacionExterna(cfg, bloquesLibres, bloquesReq);
+
+                std::cout << "[t=" << tiempoSeg << "s] [SIN ESPACIO] No se pudo asignar "
+                          << nuevo.nombre << " (" << nuevo.tamanoKB << " KB, "
+                          << bloquesReq << " bloques requeridos).\n";
+
+                if (cfg.mecanismo == 'C' && libresActuales >= bloquesReq) {
+                    motivoFin = "Fragmentacion externa impide asignacion contigua para archivo de " +
+                                std::to_string(tamAleatorioKB) + " KB";
+                } else {
+                    motivoFin = "Espacio insuficiente en el disco para asignar nuevo archivo";
+                }
+                break;
             }
         }
 
-        // A partir de los 30 segundos, cada 5 segundos: eliminar archivo al azar y simular acceso logico
-        if (t >= 30 && t % 5 == 0) {
-            eliminarArchivoAleatorio(archivosActivos, bloquesLibres, duenoBloque, gen, metricas, t);
-            simularAccesoLogico(cfg, archivosActivos, gen, metricas, t);
-        }
+        if (!detenerPorSenal && tiempoSeg >= 30 && tiempoSeg % 5 == 0) {
+            eliminarArchivoAleatorio(archivosActivos, bloquesLibres, duenoBloque, gen, metricas, tiempoSeg);
+            simularAccesoLogico(cfg, archivosActivos, gen, metricas, tiempoSeg);
 
-        if (falloAsignacion && archivosActivos.empty()) {
-            break;
+            size_t muestraReq = calcularBloquesDatos(cfg.minArchivoKB, cfg.tamBloqueKB);
+            if (cfg.mecanismo == 'I') {
+                muestraReq += calcularBloquesIndice(muestraReq, cfg.tamBloqueKB);
+            }
+            metricas.fragmentacionExternaBloques =
+                calcularFragmentacionExterna(cfg, bloquesLibres, muestraReq);
         }
     }
 
-    std::cout << "\n--- Resumen etapa 3 ---\n";
-    std::cout << "Archivos activos restantes: " << archivosActivos.size() << "\n";
-    std::cout << "Bloques libres: " << contarBloquesLibres(bloquesLibres)
-              << " / " << cfg.totalBloques << "\n";
-    std::cout << "Archivos eliminados (desde t=30s): " << metricas.archivosEliminados << "\n";
-    std::cout << "Accesos logicos simulados (desde t=30s): " << metricas.accesosLogicosRealizados << "\n";
-    std::cout << "Total bloques recorridos en accesos: " << metricas.totalBloquesRecorridos << "\n";
+    if (detenerPorSenal) {
+        motivoFin = "Interrumpida manualmente por el usuario (Ctrl + C)";
+    }
 
+    mostrarEstadisticasFinales(cfg, bloquesLibres, archivosActivos, metricas, motivoFin);
     return 0;
 }
